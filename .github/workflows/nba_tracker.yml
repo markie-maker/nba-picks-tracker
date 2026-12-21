@@ -1,0 +1,45 @@
+name: NBA Picks Tracker
+
+on:
+  schedule:
+    # Pre-game fetch: 2:00 PM PST / 5:00 PM EST (22:00 UTC)
+    - cron: '0 22 * * *'
+    # Post-game settle: 1:00 AM PST / 4:00 AM EST (09:00 UTC)
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-tracker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: espn_nba_tracker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tracker (fetch picks or settle results)
+        run: |
+          if [ "${{ github.event.schedule }}" = "0 9 * * *" ]; then
+            python3 tracker.py --settle-only
+          else
+            python3 tracker.py --now
+          fi
+
+      - name: Commit & push updated database and dashboard
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add nba_picks.db dashboard.html
+          git diff --staged --quiet || (git commit -m "chore: update NBA picks & results" && git push)
