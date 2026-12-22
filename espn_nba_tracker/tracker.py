@@ -676,8 +676,13 @@ def fetch_player_boxscores_for_date(game_date_iso: str) -> Tuple[Dict[str, Dict[
                 labels = [lbl.upper() for lbl in stat_group.get("labels", [])]
                 for athlete_row in stat_group.get("athletes", []):
                     raw_name = athlete_row.get("athlete", {}).get("displayName", "")
+                    if not raw_name:
+                        continue
+                    did_not_play = bool(athlete_row.get("didNotPlay"))
+                    dnp_reason = athlete_row.get("reason") or "DNP / Injury"
                     raw_stats = athlete_row.get("stats", [])
-                    if not raw_name or not raw_stats or len(raw_stats) != len(labels):
+                    if did_not_play or not raw_stats or len(raw_stats) != len(labels):
+                        player_stats[_normalize_name(raw_name)] = {"DNP": 1.0, "REASON": dnp_reason}
                         continue
                     mapped: Dict[str, float] = {}
                     for lbl, val in zip(labels, raw_stats):
@@ -692,6 +697,9 @@ def fetch_player_boxscores_for_date(game_date_iso: str) -> Tuple[Dict[str, Dict[
                                 mapped[lbl] = float(val)
                             except ValueError:
                                 pass
+                    if mapped.get("MIN", 1.0) == 0.0:
+                        player_stats[_normalize_name(raw_name)] = {"DNP": 1.0, "REASON": "DNP (0 min)"}
+                        continue
                     if "PTS" in mapped and "REB" in mapped and "AST" in mapped:
                         mapped["PRA"] = mapped["PTS"] + mapped["REB"] + mapped["AST"]
                         mapped["PR"] = mapped["PTS"] + mapped["REB"]
@@ -756,6 +764,11 @@ def settle_pending_picks(conn: sqlite3.Connection) -> int:
         if not player_stats and not team_games:
             continue
 
+        try:
+            all_final = all_games_final(get_nba_games(gdate.replace("-", "")))
+        except Exception:
+            all_final = False
+
         pending = conn.execute(
             "SELECT * FROM picks WHERE game_date = ? AND status = 'pending'",
             (gdate,),
@@ -765,14 +778,23 @@ def settle_pending_picks(conn: sqlite3.Connection) -> int:
             bet_type = p["bet_type"]
             status = "pending"
             actual: Optional[float] = None
+            void_note: Optional[str] = None
 
             if bet_type in BET_TYPE_TO_STAT_KEY and p["line"] is not None:
                 stat_key = BET_TYPE_TO_STAT_KEY[bet_type]
                 norm_player = _normalize_name(p["entity_name"])
                 p_stats = player_stats.get(norm_player)
-                if p_stats and stat_key in p_stats:
+                if p_stats and p_stats.get("DNP"):
+                    status = "push"
+                    actual = None
+                    void_note = f"Voided: {p_stats.get('REASON', 'DNP / Injury')}"
+                elif p_stats and stat_key in p_stats:
                     actual = p_stats[stat_key]
                     status = grade_value(actual, p["selection"], float(p["line"]))
+                elif p_stats is None and all_final:
+                    status = "push"
+                    actual = None
+                    void_note = "Voided: DNP / Injury (did not play)" 
 
             elif bet_type in ("Spread", "Moneyline"):
                 norm_team = _normalize_name(p["entity_name"])
@@ -804,13 +826,16 @@ def settle_pending_picks(conn: sqlite3.Connection) -> int:
 
             if status != "pending":
                 profit = calculate_profit_units(status, p["odds"])
+                new_rationale = p["rationale"] or ""
+                if void_note and "[Voided:" not in new_rationale:
+                    new_rationale = f"{new_rationale} [{void_note}]".strip()
                 conn.execute(
                     """
                     UPDATE picks
-                    SET status = ?, actual_value = ?, profit_units = ?, graded_at = ?
+                    SET status = ?, actual_value = ?, profit_units = ?, rationale = ?, graded_at = ?
                     WHERE id = ?
                     """,
-                    (status, actual, profit, now_iso, p["id"]),
+                    (status, actual, profit, new_rationale, now_iso, p["id"]),
                 )
                 graded_count += 1
 
@@ -1753,6 +1778,38 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
   .pill-nav[data-tab="backtest"] .pill-slider {{
     transform: translateX(200%);
   }}
+  .hdr-right {{
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+  }}
+  .hdr-actions {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }}
+  .upd-btn {{
+    appearance: none;
+    background: transparent;
+    border: 1px solid var(--rule);
+    border-radius: 999px;
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    padding: 4px 10px;
+    cursor: pointer;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }}
+  .upd-btn:hover {{ border-color: var(--ink); color: var(--accent); }}
+  @media (max-width: 640px) {{
+    .hdr-right {{ align-items: flex-start; }}
+    .hdr-actions {{ justify-content: flex-start; }}
+  }}
   .today-meta-bar {{
     display: flex;
     flex-wrap: wrap;
@@ -2027,6 +2084,76 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
     transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
     z-index: 0;
   }}
+  .market-pill {{
+    position: relative;
+    display: inline-grid;
+    grid-template-columns: 1fr 1fr;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--tint);
+    border: 1px solid var(--rule);
+    margin: 2px 0 12px;
+  }}
+  .market-pill-slider {{
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    width: calc(50% - 4px);
+    height: calc(100% - 8px);
+    border-radius: 999px;
+    background: var(--ink);
+    box-shadow: 0 2px 8px rgba(24, 24, 22, 0.16);
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 0;
+  }}
+  .market-pill[data-market="kalshi"] .market-pill-slider {{
+    transform: translateX(100%);
+  }}
+  .market-pill-btn {{
+    position: relative;
+    z-index: 1;
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-size: 0.78rem;
+    font-weight: 500;
+    padding: 6px 14px;
+    border-radius: 999px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color 0.18s ease;
+  }}
+  .market-pill-btn.active {{ color: var(--bg); }}
+  .kalshi-tag {{
+    display: inline-block;
+    margin-top: 6px;
+    font-family: var(--font-mono);
+    font-size: 0.71rem;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--win);
+    color: var(--win);
+  }}
+  .kalshi-tag.unsupported {{
+    border-color: var(--rule);
+    color: var(--muted);
+  }}
+  .kalshi-modal-box {{
+    display: none;
+    padding: 12px 0 14px;
+    border-bottom: 1px solid var(--rule);
+  }}
+  .kalshi-modal-box.open {{ display: block; }}
+  .kalshi-row {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+  }}
   .modal-pill[data-mode="flat_pct"] .modal-pill-slider {{
     transform: translateX(100%);
   }}
@@ -2180,7 +2307,13 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
       <h1>ESPN NBA Picks</h1>
       <div class="subtitle" id="mastheadSub">Author accuracy and bet-type ledger</div>
     </div>
-    <div class="updated" id="updatedAt"></div>
+    <div class="hdr-right">
+      <div class="updated" id="updatedAt"></div>
+      <div class="hdr-actions">
+        <button type="button" class="upd-btn" onclick="forceRefreshPage()">↻ Refresh</button>
+        <a class="upd-btn" href="https://github.com/markie-maker/nba-picks-tracker/actions/workflows/nba_tracker.yml" target="_blank" rel="noopener">Run Cloud Update ↗</a>
+      </div>
+    </div>
   </header>
 
   <section class="kpi-grid" id="kpis"></section>
@@ -2262,7 +2395,13 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
         <h1>Today's Bets</h1>
         <div class="subtitle" id="todaySubtitle">Pending picks matching your Backtest criteria</div>
       </div>
-      <div class="updated" id="todayUpdatedAt"></div>
+      <div class="hdr-right">
+        <div class="updated" id="todayUpdatedAt"></div>
+        <div class="hdr-actions">
+          <button type="button" class="upd-btn" onclick="forceRefreshPage()">↻ Refresh</button>
+          <a class="upd-btn" href="https://github.com/markie-maker/nba-picks-tracker/actions/workflows/nba_tracker.yml" target="_blank" rel="noopener">Run Cloud Update ↗</a>
+        </div>
+      </div>
     </header>
 
     <div class="today-meta-bar">
@@ -2280,6 +2419,11 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
       <div class="section-head">
         <h2>Matching Picks</h2>
         <div class="updated" id="todayMatchCount"></div>
+      </div>
+      <div class="market-pill" id="marketPill" data-market="sportsbook" role="group" aria-label="Market mode">
+        <div class="market-pill-slider"></div>
+        <button type="button" class="market-pill-btn active" id="mktSportsbook" onclick="setMarketMode('sportsbook')">Sportsbook</button>
+        <button type="button" class="market-pill-btn" id="mktKalshi" onclick="setMarketMode('kalshi')">Kalshi (Webull)</button>
       </div>
       <div class="updated" id="todayCriteriaSummary" style="margin-bottom:10px;"></div>
       <div id="todayMatchingList" class="today-list"></div>
@@ -2334,6 +2478,12 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
       </div>
       <div class="updated" id="btUpdatedAt"></div>
     </header>
+
+    <div class="market-pill" id="btMarketPill" data-market="sportsbook" role="group" aria-label="Backtest market mode" style="margin-bottom:16px;">
+      <div class="market-pill-slider"></div>
+      <button type="button" class="market-pill-btn active" id="btMktSportsbook" onclick="setMarketMode('sportsbook')">Sportsbook</button>
+      <button type="button" class="market-pill-btn" id="btMktKalshi" onclick="setMarketMode('kalshi')">Kalshi (Webull)</button>
+    </div>
 
     <section class="bt-controls">
       <div class="bt-field">
@@ -2421,6 +2571,16 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
     </div>
     <div class="today-rationale" id="bmRationale" style="margin-top:12px;"></div>
     <div class="modal-stats" id="bmStats"></div>
+    <div class="kalshi-modal-box" id="bmKalshiBox">
+      <div class="m-stat-label">Webull / Kalshi Milestone Tier</div>
+      <div class="kalshi-row">
+        <div class="modal-chips" id="bmKalshiTiers" style="margin-top:0;"></div>
+        <label style="font-family:var(--font-mono);font-size:0.74rem;color:var(--muted);display:flex;align-items:center;gap:6px;">
+          Price (¢)
+          <input id="bmKalshiCents" type="number" min="1" max="99" step="1" value="53" class="bet-stake-in" style="width:52px;" />
+        </label>
+      </div>
+    </div>
     <div class="modal-stake-box">
       <div class="modal-pill" id="bmPill" data-mode="flat_dollar">
         <div class="modal-pill-slider"></div>
@@ -2902,6 +3062,12 @@ renderNested();
 renderPicks();
 
 // ---- Floating Pill Navigation ----
+function forceRefreshPage() {{
+  const hash = window.location.hash || "#overview";
+  const base = window.location.href.split("#")[0].split("?")[0];
+  window.location.href = `${{base}}?t=${{Date.now()}}${{hash}}`;
+}}
+
 function switchTab(tab) {{
   const active = (tab === "today" || tab === "backtest") ? tab : "overview";
   document.getElementById("pageOverview").classList.toggle("active", active === "overview");
@@ -3180,14 +3346,85 @@ function renderEquityChart(points, startBal, svgId = "btEquitySvg", tipId = "btT
   }});
 }}
 
+const MARKET_MODE_KEY = "espn_nba_market_mode_v1";
+let marketMode = "sportsbook";
+try {{
+  const savedMkt = localStorage.getItem(MARKET_MODE_KEY);
+  if (savedMkt === "kalshi" || savedMkt === "sportsbook") marketMode = savedMkt;
+}} catch (e) {{}}
+
+function setMarketMode(mode) {{
+  marketMode = mode === "kalshi" ? "kalshi" : "sportsbook";
+  try {{ localStorage.setItem(MARKET_MODE_KEY, marketMode); }} catch (e) {{}}
+  const btPill = document.getElementById("btMarketPill");
+  if (btPill) btPill.setAttribute("data-market", marketMode);
+  const btSb = document.getElementById("btMktSportsbook");
+  const btKa = document.getElementById("btMktKalshi");
+  if (btSb) btSb.classList.toggle("active", marketMode === "sportsbook");
+  if (btKa) btKa.classList.toggle("active", marketMode === "kalshi");
+  runBacktest();
+}}
+
+function oddsToCents(odds) {{
+  const o = (odds === null || odds === undefined || odds === 0) ? -110 : Number(odds);
+  const prob = o > 0 ? 100 / (o + 100) : Math.abs(o) / (Math.abs(o) + 100);
+  return Math.max(1, Math.min(99, Math.round(prob * 100)));
+}}
+
+function centsToOdds(cents) {{
+  const c = Math.max(1, Math.min(99, Math.round(Number(cents) || 53)));
+  if (c >= 50) return -Math.round((c / (100 - c)) * 100);
+  return Math.round(((100 - c) / c) * 100);
+}}
+
+function parsePickLine(p) {{
+  if (p.line !== null && p.line !== undefined && !Number.isNaN(Number(p.line))) return Number(p.line);
+  const m = (p.raw_text || "").match(/(\d+(?:\.5)?)\+?\s*(?:points?|pts|rebounds?|rebs?|assists?|asts?|3-pointers?|3s|threes)/i);
+  return m ? Number(m[1]) : null;
+}}
+
+function mapToKalshi(p) {{
+  const bt = p.bet_type || "";
+  const line = parsePickLine(p);
+  const cents = oddsToCents(p.odds);
+  const entity = p.entity_name || (p.raw_text || "").split(/\s+OVER|\s+UNDER|\s+\d+\+/i)[0];
+  let step = null, unit = "", minTier = 1;
+  if (bt === "Player Prop - Points") {{ step = 5; unit = "pts"; minTier = 5; }}
+  else if (bt === "Player Prop - Rebounds") {{ step = 2; unit = "reb"; minTier = 4; }}
+  else if (bt === "Player Prop - Assists") {{ step = 2; unit = "ast"; minTier = 2; }}
+  else if (bt === "Player Prop - 3-Pointers") {{ step = 1; unit = "3pm"; minTier = 1; }}
+  else if (bt === "Player Prop - PRA") {{ step = 5; unit = "pts+reb+ast"; minTier = 10; }}
+  else if (bt === "Spread") {{
+    return {{ supported: false, reason: "Use Game Winner YES/NO on Kalshi", cents, tiers: [] }};
+  }} else {{
+    return {{ supported: false, reason: "P+R / P+A — not a standard Kalshi tab", cents, tiers: [] }};
+  }}
+  if (line === null) {{
+    return {{ supported: false, reason: "No numeric line found", cents, tiers: [] }};
+  }}
+  const low = Math.max(minTier, Math.floor(line / step) * step);
+  const high = Math.max(minTier, Math.ceil(line / step) * step);
+  const tiers = low === high ? [`${{low}}+ ${{unit}}`] : [`${{low}}+ ${{unit}}`, `${{high}}+ ${{unit}}`];
+  const recommended = tiers[0];
+  return {{ supported: true, entity, unit, step, cents, tiers, recommended, line }};
+}}
+
 function runBacktest() {{
   const startBal = Math.max(10, Number(document.getElementById("btBankroll").value) || 1000);
   const stakeParam = Math.max(0.1, Number(document.getElementById("btStake").value) || 50);
   const minOdds = Number(document.getElementById("btMaxOdds").value);
 
+  const btPill = document.getElementById("btMarketPill");
+  if (btPill) btPill.setAttribute("data-market", marketMode);
+  const btSb = document.getElementById("btMktSportsbook");
+  const btKa = document.getElementById("btMktKalshi");
+  if (btSb) btSb.classList.toggle("active", marketMode === "sportsbook");
+  if (btKa) btKa.classList.toggle("active", marketMode === "kalshi");
+
   const filtered = gradedAll
     .filter(p => {{
       if (!selectedPairs.has(`${{p.author}}|||${{p.bet_type}}`)) return false;
+      if (marketMode === "kalshi" && !mapToKalshi(p).supported) return false;
       const od = (p.odds === null || p.odds === undefined) ? -110 : Number(p.odds);
       if (minOdds > -9000 && od < minOdds) return false;
       return true;
@@ -3238,8 +3475,12 @@ function runBacktest() {{
     `<div class="kpi"><div class="kpi-label">${{k.label}}</div><div class="kpi-val">${{k.val}}</div><div class="kpi-sub">${{k.sub}}</div></div>`
   ).join("");
 
-  document.getElementById("btCurveNote").textContent = `${{filtered.length}} simulated bets`;
-  document.getElementById("btLedgerCount").textContent = `${{ledgerRows.length}} bets`;
+  document.getElementById("btCurveNote").textContent = marketMode === "kalshi"
+    ? `${{filtered.length}} Kalshi-eligible simulated bets`
+    : `${{filtered.length}} simulated bets`;
+  document.getElementById("btLedgerCount").textContent = marketMode === "kalshi"
+    ? `${{ledgerRows.length}} Kalshi bets`
+    : `${{ledgerRows.length}} bets`;
   renderEquityChart(points, startBal);
   renderSimAuthorCards(ledgerRows);
 }}
@@ -3321,9 +3562,9 @@ function renderSimAuthorCards(ledgerRows) {{
                 ${{visibleBets.map(r => `
                   <tr>
                     <td class="num" style="text-align:left;padding-right:12px;">${{r.game_date}}</td>
-                    <td>${{r.raw_text}}</td>
+                    <td>${{r.raw_text}}${{marketMode === "kalshi" ? (() => {{ const km = mapToKalshi(r); return km.supported ? ` <span class="node-count">[${{km.recommended}}]</span>` : ""; }})() : ""}}</td>
                     <td>${{r.bet_type}}</td>
-                    <td class="num">${{fmtOdds(r.odds)}}</td>
+                    <td class="num">${{marketMode === "kalshi" ? `${{oddsToCents(r.odds)}}¢` : fmtOdds(r.odds)}}</td>
                     <td class="num">${{fmtMoney(r.risk)}}</td>
                     <td><span class="badge ${{r.status}}">${{r.status}}</span></td>
                     <td class="num ${{r.profit >= 0 ? "pos" : "neg"}}">${{fmtSignedMoney(r.profit)}}</td>
@@ -3416,6 +3657,7 @@ function syncMyBetsWithData() {{
     const match = byId.get(b.pickId) || byKey.get(b.key);
     if (match && (match.status === "win" || match.status === "loss" || match.status === "push") && b.status !== match.status) {{
       b.status = match.status;
+      b.rationale = match.rationale || b.rationale || "";
       b.settledAt = new Date().toISOString();
       changed = true;
     }}
@@ -3423,12 +3665,12 @@ function syncMyBetsWithData() {{
   if (changed) saveMyAccount();
 }}
 
-function logMyBet(pickId, stakeOverride) {{
+function logMyBet(pickId, stakeOverride, oddsOverride = null, labelOverride = null) {{
   const p = DATA.picks.find(x => x.id === pickId);
   if (!p) return;
   const key = pickKey(p);
   if (myAccount.bets.some(b => b.key === key)) return;
-  const od = (p.odds === null || p.odds === undefined) ? -110 : Number(p.odds);
+  const od = oddsOverride !== null ? Number(oddsOverride) : ((p.odds === null || p.odds === undefined) ? -110 : Number(p.odds));
   const stake = Math.max(0.5, Math.round((Number(stakeOverride) || 50) * 100) / 100);
   myAccount.bets.push({{
     key,
@@ -3436,7 +3678,7 @@ function logMyBet(pickId, stakeOverride) {{
     game_date: p.game_date,
     author: p.author,
     bet_type: p.bet_type,
-    raw_text: p.raw_text,
+    raw_text: labelOverride || p.raw_text,
     odds: od,
     stake,
     status: (p.status === "win" || p.status === "loss" || p.status === "push") ? p.status : "pending",
@@ -3534,7 +3776,7 @@ function renderMyAccount() {{
           <td>${{b.author}}</td>
           <td class="num">${{fmtOdds(b.odds)}}</td>
           <td class="num">${{fmtMoney(b.stake)}}</td>
-          <td><span class="badge ${{b.status}}">${{b.status}}</span></td>
+          <td><span class="badge ${{b.status}}">${{(b.status === "push" && (b.rationale || "").includes("[Voided:")) ? "void" : b.status}}</span></td>
           <td class="num">${{pTxt}}</td>
           <td class="num">
             ${{b.status === "pending" ? `<button type="button" class="s-btn" title="Remove pending bet" onclick="removeMyBet('${{escKey}}')">×</button>` : ""}}
@@ -3585,8 +3827,16 @@ function renderTodayBets() {{
   const stakeUnit = sizeMode === "flat_dollar" ? fmtMoney(stakeParam) : `${{stakeParam}}% of ${{fmtMoney(startBal)}}`;
   const oddsLabel = minOdds > -9000 ? `${{fmtOdds(minOdds)}} or better` : "All odds";
 
-  document.getElementById("todayCriteriaSummary").textContent =
-    `Filtered by Backtest: ${{selectedPairs.size}} author/type selections · Suggested stake ${{stakeUnit}} · Odds ${{oddsLabel}}`;
+  const mktPill = document.getElementById("marketPill");
+  if (mktPill) mktPill.setAttribute("data-market", marketMode);
+  const mktSb = document.getElementById("mktSportsbook");
+  const mktKa = document.getElementById("mktKalshi");
+  if (mktSb) mktSb.classList.toggle("active", marketMode === "sportsbook");
+  if (mktKa) mktKa.classList.toggle("active", marketMode === "kalshi");
+
+  document.getElementById("todayCriteriaSummary").textContent = marketMode === "kalshi"
+    ? `Kalshi (Webull) mode · Points &amp; PRA by 5+, Rebounds &amp; Assists by 2+, 3PM by 1+ · Price in ¢`
+    : `Filtered by Backtest: ${{selectedPairs.size}} author/type selections · Suggested stake ${{stakeUnit}} · Odds ${{oddsLabel}}`;
 
   const pending = DATA.picks
     .filter(p => p.status === "pending")
@@ -3609,13 +3859,16 @@ function renderTodayBets() {{
     const od = (p.odds === null || p.odds === undefined) ? -110 : Number(p.odds);
     const pairOk = selectedPairs.has(`${{p.author}}|||${{p.bet_type}}`);
     const oddsOk = !(minOdds > -9000 && od < minOdds);
-    if (pairOk && oddsOk) {{
+    const km = mapToKalshi(p);
+    const kalshiOk = (marketMode !== "kalshi") || km.supported;
+    if (pairOk && oddsOk && kalshiOk) {{
       const potentialWin = Math.round(oddsProfit(cleanStake, od) * 100) / 100;
       matching.push({{ ...p, odds: od, stake: cleanStake, potentialWin }});
     }} else {{
       const reasons = [];
       if (!pairOk) reasons.push("Author / bet type unchecked");
       if (!oddsOk) reasons.push(`Odds below ${{fmtOdds(minOdds)}}`);
+      if (!kalshiOk) reasons.push(km.reason);
       excluded.push({{ ...p, odds: od, reason: reasons.join(" · ") }});
     }}
   }});
@@ -3636,13 +3889,21 @@ function renderTodayBets() {{
         <div class="today-item">
           <div class="today-main">
             <div class="today-pick">${{r.raw_text}}</div>
-            <div class="today-sub">${{r.author}} · ${{r.bet_type}} · Odds ${{fmtOdds(r.odds)}}</div>
+            <div class="today-sub">${{r.author}} · ${{r.bet_type}} · ${{marketMode === "kalshi" ? `Est. ${{oddsToCents(r.odds)}}¢` : `Odds ${{fmtOdds(r.odds)}}`}}</div>
+            ${{marketMode === "kalshi" ? (() => {{
+              const km = mapToKalshi(r);
+              return km.supported
+                ? `<div class="kalshi-tag">Kalshi: ${{km.tiers.join(" or ")}} · ~${{km.cents}}¢</div>`
+                : `<div class="kalshi-tag unsupported">${{km.reason}}</div>`;
+            }})() : ""}}
             ${{r.rationale ? `<div class="today-rationale">${{r.rationale}}</div>` : ""}}
             ${{r.article_url ? `<a class="today-link" href="${{r.article_url}}" target="_blank" rel="noopener">Open ESPN article ↗</a>` : ""}}
           </div>
           <div class="today-nums">
             <div class="today-stake">Suggested ${{fmtMoney(r.stake)}}</div>
-            <div class="today-win">To win ${{fmtSignedMoney(r.potentialWin)}}</div>
+            <div class="today-win">${{marketMode === "kalshi"
+              ? `${{Math.max(1, Math.floor(r.stake / (oddsToCents(r.odds) / 100)))}} contracts`
+              : `To win ${{fmtSignedMoney(r.potentialWin)}}`}}</div>
             <div class="bet-act">
               ${{existing
                 ? `<span class="logged-pill">Logged · ${{fmtMoney(existing.stake)}}</span><button type="button" class="s-btn" onclick="removeMyBet('${{escKey}}')">Remove</button>`
@@ -3690,6 +3951,7 @@ function renderTodayBets() {{
 
 let activeModalPickId = null;
 let modalStakeMode = "flat_dollar";
+let activeKalshiTier = null;
 
 function getAcctAvailable() {{
   let atRisk = 0, realized = 0;
@@ -3740,10 +4002,15 @@ function updateModalPayout() {{
   const stake = modalStakeMode === "flat_pct"
     ? Math.round((avail * (rawVal / 100.0)) * 100) / 100
     : Math.round(rawVal * 100) / 100;
-  const winAmt = Math.round(oddsProfit(stake, od) * 100) / 100;
-  const payout = Math.round((stake + winAmt) * 100) / 100;
-  const implied = od > 0 ? (100 / (od + 100)) * 100 : (Math.abs(od) / (Math.abs(od) + 100)) * 100;
-  const after = Math.round((avail - stake) * 100) / 100;
+  const isKalshiActive = marketMode === "kalshi" && document.getElementById("bmKalshiBox").classList.contains("open");
+  const cents = isKalshiActive ? Math.max(1, Math.min(99, Math.round(Number(document.getElementById("bmKalshiCents").value) || 53))) : oddsToCents(od);
+  const effOdds = isKalshiActive ? centsToOdds(cents) : od;
+  const contracts = isKalshiActive ? Math.floor(stake / (cents / 100)) : 0;
+  const actualRisk = isKalshiActive ? Math.round(contracts * (cents / 100) * 100) / 100 : stake;
+  const winAmt = isKalshiActive ? Math.round((contracts - actualRisk) * 100) / 100 : Math.round(oddsProfit(stake, effOdds) * 100) / 100;
+  const payout = isKalshiActive ? contracts : Math.round((stake + winAmt) * 100) / 100;
+  const implied = isKalshiActive ? cents : (od > 0 ? (100 / (od + 100)) * 100 : (Math.abs(od) / (Math.abs(od) + 100)) * 100);
+  const after = Math.round((avail - actualRisk) * 100) / 100;
   const afterCls = after < 0 ? "color:var(--loss);" : "";
 
   document.getElementById("bmPill").setAttribute("data-mode", modalStakeMode);
@@ -3754,7 +4021,12 @@ function updateModalPayout() {{
   document.getElementById("bmModePct").classList.toggle("active", modalStakeMode === "flat_pct");
   renderModalChips();
 
-  document.getElementById("bmPayout").innerHTML = `
+  document.getElementById("bmPayout").innerHTML = isKalshiActive ? `
+    <div><span>Contracts</span><strong>${{contracts}} × ${{cents}}¢</strong></div>
+    <div><span>To Win</span><strong class="pos">${{fmtSignedMoney(winAmt)}}</strong></div>
+    <div><span>Max Payout</span><strong>${{fmtMoney(payout)}}</strong></div>
+    <div><span>Cash After</span><strong style="${{afterCls}}">${{fmtMoney(after)}}</strong></div>
+  ` : `
     <div><span>To Win</span><strong class="pos">${{fmtSignedMoney(winAmt)}}</strong></div>
     <div><span>Total Payout</span><strong>${{fmtMoney(payout)}}</strong></div>
     <div><span>Cash After</span><strong style="${{afterCls}}">${{fmtMoney(after)}}</strong></div>
@@ -3785,6 +4057,27 @@ function openBetModal(pickId) {{
     statChipHtml(`${{p.author}}`, authRow) +
     statChipHtml(`${{p.bet_type.replace("Player Prop - ", "")}}`, typeRow) +
     statChipHtml("This Combo", comboRow);
+
+  const kBox = document.getElementById("bmKalshiBox");
+  const km = mapToKalshi(p);
+  if (marketMode === "kalshi" && km.supported) {{
+    kBox.classList.add("open");
+    activeKalshiTier = km.recommended;
+    document.getElementById("bmKalshiCents").value = km.cents;
+    document.getElementById("bmKalshiTiers").innerHTML = km.tiers.map(t =>
+      `<button type="button" class="m-chip ${{t === activeKalshiTier ? "active" : ""}}" data-tier="${{t}}">${{t}}</button>`
+    ).join("");
+    document.querySelectorAll("#bmKalshiTiers .m-chip").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        activeKalshiTier = btn.getAttribute("data-tier");
+        document.querySelectorAll("#bmKalshiTiers .m-chip").forEach(b => b.classList.toggle("active", b === btn));
+        updateModalPayout();
+      }});
+    }});
+  }} else {{
+    kBox.classList.remove("open");
+    activeKalshiTier = null;
+  }}
 
   updateModalPayout();
   document.getElementById("betModal").classList.add("open");
@@ -3820,16 +4113,28 @@ document.getElementById("bmModePct").addEventListener("click", () => {{
   updateModalPayout();
 }});
 document.getElementById("bmStakeInput").addEventListener("input", updateModalPayout);
+document.getElementById("bmKalshiCents").addEventListener("input", updateModalPayout);
 document.getElementById("bmConfirm").addEventListener("click", () => {{
   if (activeModalPickId === null) return;
+  const p = DATA.picks.find(x => x.id === activeModalPickId);
   const avail = getAcctAvailable();
   const rawVal = Math.max(0.1, Number(document.getElementById("bmStakeInput").value) || 0);
-  const stake = modalStakeMode === "flat_pct"
+  const baseStake = modalStakeMode === "flat_pct"
     ? Math.round((avail * (rawVal / 100.0)) * 100) / 100
     : Math.round(rawVal * 100) / 100;
+  const isKalshiActive = marketMode === "kalshi" && document.getElementById("bmKalshiBox").classList.contains("open");
   const pid = activeModalPickId;
-  closeBetModal();
-  logMyBet(pid, stake);
+  if (isKalshiActive && p) {{
+    const cents = Math.max(1, Math.min(99, Math.round(Number(document.getElementById("bmKalshiCents").value) || 53)));
+    const contracts = Math.max(1, Math.floor(baseStake / (cents / 100)));
+    const exactRisk = Math.round(contracts * (cents / 100) * 100) / 100;
+    const label = `${{p.entity_name || p.raw_text}} ${{activeKalshiTier || ""}} (${{contracts}}×${{cents}}¢ Kalshi)`.trim();
+    closeBetModal();
+    logMyBet(pid, exactRisk, centsToOdds(cents), label);
+  }} else {{
+    closeBetModal();
+    logMyBet(pid, baseStake);
+  }}
 }});
 
 const _origRunBacktest = runBacktest;
