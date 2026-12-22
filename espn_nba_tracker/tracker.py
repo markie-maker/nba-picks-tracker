@@ -206,9 +206,13 @@ def parse_pick_line(raw_line: str) -> Optional[Dict[str, Any]]:
     if len(cleaned) < 6 or len(cleaned) > 180:
         return None
 
-    # Extract trailing odds like (-104) or (+125)
+    # Extract odds like (-104) or (+125), allowing trailing "at Warriors" / "vs. Pistons"
     odds: Optional[int] = None
-    odds_match = re.search(r"\(([+-]?\d{3,4})\)\s*$", cleaned)
+    odds_match = re.search(
+        r"\(([+-]?\d{3,4})\)(?:\s+(?:at|vs\.?)\s+[A-Za-z0-9 .'-]+)?\s*$",
+        cleaned,
+        re.I,
+    )
     if odds_match:
         try:
             odds = int(odds_match.group(1))
@@ -486,7 +490,12 @@ def parse_espn_article(page_html: str, default_date: str) -> Dict[str, Any]:
             # Detect section switches
             if tag in ("h2", "h3", "h4"):
                 low = text.lower()
-                if "best bet" in low or "picks" in low and "editor" not in low:
+                if (
+                    any(k in low for k in ("best bet", "nba bet", "bets to make", "today's bet", "betting", "picks", "prop", "wager"))
+                    and "editor" not in low
+                    and "fantasy add" not in low
+                    and "stream team" not in low
+                ):
                     section = "bets"
                     continue
                 if "projection" in low and "injury" in low:
@@ -549,6 +558,29 @@ def parse_espn_article(page_html: str, default_date: str) -> Dict[str, Any]:
             picks.append(pending_pick)
         if current_proj and current_proj.get("matchup"):
             projections.append(current_proj)
+
+    # Fallback: if heading detection didn't match, scan elements that contain explicit odds (-XXX / +XXX)
+    if not picks and body:
+        seen_raw = set()
+        for el in body.find_all(["h3", "h4", "p", "li", "strong", "b"]):
+            text = normalize_dash(el.get_text(" ", strip=True))
+            if not text or not re.search(r"\([+-]?\d{3,4}\)", text):
+                continue
+            cand = text
+            first_strong = el.find(["strong", "b"]) if el.name not in ("strong", "b") else None
+            if first_strong:
+                st = normalize_dash(first_strong.get_text(" ", strip=True))
+                if re.search(r"\([+-]?\d{3,4}\)", st):
+                    cand = st
+            parsed = parse_pick_line(cand)
+            if parsed and parsed["raw_text"] not in seen_raw:
+                seen_raw.add(parsed["raw_text"])
+                parsed["rationale"] = ""
+                picks.append(parsed)
+
+    if not picks and body:
+        hdrs = [normalize_dash(h.get_text(" ", strip=True)) for h in body.find_all(["h2", "h3"])[:8]]
+        print(f"[parse] 0 picks parsed. Headings seen: {hdrs}")
 
     return {
         "article_date": article_date,
