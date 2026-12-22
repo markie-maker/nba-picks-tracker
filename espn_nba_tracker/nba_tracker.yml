@@ -1,0 +1,53 @@
+name: NBA Picks Tracker
+
+on:
+  schedule:
+    # Pre-game fetch: 2:00 PM PST / 5:00 PM EST (22:00 UTC)
+    - cron: '0 22 * * *'
+    # Post-game settle #1: 1:00 AM PST / 4:00 AM EST (09:00 UTC)
+    - cron: '0 9 * * *'
+    # Post-game settle #2 (overtime/late games safety check): 3:00 AM PST / 6:00 AM EST (11:00 UTC)
+    - cron: '0 11 * * *'
+  workflow_dispatch: # Allows manual one-click run from GitHub Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  update-tracker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: espn_nba_tracker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tracker (fetch picks or settle results)
+        run: |
+          if [ "${{ github.event.schedule }}" = "0 9 * * *" ] || [ "${{ github.event.schedule }}" = "0 11 * * *" ]; then
+            echo "Running post-game auto-settle..."
+            python3 tracker.py --settle-only
+          else
+            echo "Running pre-game picks fetch + settle + dashboard rebuild..."
+            python3 tracker.py --now
+          fi
+
+      - name: Commit & push updated database and dashboard
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add nba_picks.db dashboard.html
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update NBA picks & results"
+            git pull --rebase --autostash origin main
+            git push
+          fi
