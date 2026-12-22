@@ -386,6 +386,36 @@ def discover_daily_article_url(fallback_url: str = DEFAULT_ARTICLE_URL) -> str:
 
 
 def fetch_article_html(url: str) -> str:
+    """Fetch ESPN article HTML, preferring ESPN's public news API when a story ID is present."""
+    m = re.search(r"/(?:story/_/id/|id=)(\d+)", url)
+    if m:
+        story_id = m.group(1)
+        for api_url in (
+            f"https://now.core.api.espn.com/v1/sports/news/{story_id}",
+            f"https://content.core.api.espn.com/v1/sports/news/{story_id}",
+        ):
+            try:
+                api_resp = requests.get(api_url, headers=HEADERS, timeout=20)
+                if api_resp.ok:
+                    data = api_resp.json()
+                    hl = (data.get("headlines") or [data])[0]
+                    story_html = hl.get("story") or ""
+                    headline = hl.get("headline") or ""
+                    byline = hl.get("byline") or ""
+                    published = hl.get("published") or ""
+                    if story_html:
+                        return (
+                            f"<!DOCTYPE html><html><head>"
+                            f"<meta name='author' content='{byline}'/>"
+                            f"<meta property='article:published_time' content='{published}'/>"
+                            f"</head><body><h1>{headline}</h1>"
+                            f"<div class='author'>{byline}</div>"
+                            f"<div class='article-body'>{story_html}</div>"
+                            f"</body></html>"
+                        )
+            except Exception:
+                pass
+
     resp = requests.get(url, headers=HEADERS, timeout=25)
     resp.raise_for_status()
     return resp.text
@@ -3379,7 +3409,7 @@ function centsToOdds(cents) {{
 
 function parsePickLine(p) {{
   if (p.line !== null && p.line !== undefined && !Number.isNaN(Number(p.line))) return Number(p.line);
-  const m = (p.raw_text || "").match(/(\d+(?:\.5)?)\+?\s*(?:points?|pts|rebounds?|rebs?|assists?|asts?|3-pointers?|3s|threes)/i);
+  const m = (p.raw_text || "").match(/(\\d+(?:\\.5)?)\\+?\\s*(?:points?|pts|rebounds?|rebs?|assists?|asts?|3-pointers?|3s|threes)/i);
   return m ? Number(m[1]) : null;
 }}
 
@@ -3387,7 +3417,7 @@ function mapToKalshi(p) {{
   const bt = p.bet_type || "";
   const line = parsePickLine(p);
   const cents = oddsToCents(p.odds);
-  const entity = p.entity_name || (p.raw_text || "").split(/\s+OVER|\s+UNDER|\s+\d+\+/i)[0];
+  const entity = p.entity_name || (p.raw_text || "").split(/\\s+OVER|\\s+UNDER|\\s+\\d+\\+/i)[0];
   let step = null, unit = "", minTier = 1;
   if (bt === "Player Prop - Points") {{ step = 5; unit = "pts"; minTier = 5; }}
   else if (bt === "Player Prop - Rebounds") {{ step = 2; unit = "reb"; minTier = 4; }}
