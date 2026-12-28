@@ -67,17 +67,10 @@ python3 tracker.py --postgame-wait
 ```
 
 
-## Cloud Automation (No Computer Needed) — GitHub + GitHub Actions
+## Cloud Automation — GitHub Actions
 
-This bundle includes `.github/workflows/nba_tracker.yml` and `index.html` so you can run the tracker **free in the cloud** and open the live dashboard from your phone:
+The repository's root `.github/workflows/nba_tracker.yml` checks ESPN's scoreboard every 15 minutes near the earliest NBA tipoffs, then fetches the article once in the window around 30 minutes before Game 1. GitHub's scheduler is best-effort, so the fetch can be up to 15 minutes early or late. Starting at the first tipoff, hourly checks grade any completed picks. These checks use the NBA date in Eastern Time and skip dates without games.
 
-1. Create a **new GitHub repository** (e.g., `nba-picks-tracker`).
-2. Upload/push all files from this folder (make sure the hidden `.github/workflows/nba_tracker.yml` folder is included).
-3. Go to **Settings → Actions → General → Workflow permissions** and enable **Read and write permissions**.
-4. Go to **Settings → Pages → Build and deployment**, set **Source** to **Deploy from a branch**, pick **`main`** / **`/ (root)`**, and click **Save**.
-5. Wait ~1 minute — your live mobile-friendly dashboard will be at `https://<your-username>.github.io/<repo-name>/`.
+When the tracker changes `nba_picks.db` or `dashboard.html`, it commits those files and explicitly starts the Pages workflow. The Pages workflow publishes `espn_nba_tracker/`, including its `index.html` redirect and generated dashboard. No deployment runs for no-op schedule checks.
 
-GitHub Actions automatically runs **twice daily**:
-- **22:00 UTC** (2:00 PM PST / 5:00 PM EST): Fetches ESPN's daily picks article and rebuilds `dashboard.html`.
-- **09:00 UTC** (1:00 AM PST / 4:00 AM EST): Grades completed picks against official NBA box scores and rebuilds `dashboard.html` so your logged bets auto-settle.
-- You can also trigger a run anytime from **Actions → NBA Picks Tracker → Run workflow**.
+To enable deployment, go to **Settings → Pages → Build and deployment** and set **Source** to **GitHub Actions**. The tracker workflow needs repository workflow permissions to write contents and dispatch the Pages workflow. You can trigger a fetch anytime from **Actions → NBA Picks Tracker → Run workflow**.

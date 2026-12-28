@@ -20,9 +20,11 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 try:
     import requests
@@ -60,6 +62,71 @@ HEADERS = {
 
 DEFAULT_DB = Path("nba_picks.db")
 DEFAULT_DASHBOARD = Path("dashboard.html")
+NBA_TIMEZONE = ZoneInfo("America/New_York")
+
+
+def canonicalize_author_name(author: str) -> str:
+    """Canonicalize known ESPN author spelling/encoding variants."""
+    normalized = unicodedata.normalize("NFKD", author.strip())
+    ascii_name = "".join(
+        char for char in normalized if not unicodedata.combining(char)
+    ).encode("ascii", "ignore").decode("ascii")
+    key = re.sub(r"[^a-z]", "", ascii_name.casefold())
+    if key in {"andresnellings", "andrsnellings"}:
+        return "André Snellings"
+    return re.sub(r"\s+", " ", author.strip())
+
+
+def migrate_author_names(conn: sqlite3.Connection) -> None:
+    """Merge name-variant André Snellings records without losing settled results."""
+    article_rows = conn.execute("SELECT id, author FROM articles").fetchall()
+    for row in article_rows:
+        canonical = canonicalize_author_name(row["author"])
+        if canonical != row["author"]:
+            conn.execute("UPDATE articles SET author = ? WHERE id = ?", (canonical, row["id"]))
+
+    pick_rows = conn.execute(
+        "SELECT id, game_date, author, raw_text, status, actual_value, profit_units, graded_at, rationale "
+        "FROM picks ORDER BY id"
+    ).fetchall()
+    groups: Dict[Tuple[str, str, str], List[sqlite3.Row]] = {}
+    for row in pick_rows:
+        canonical = canonicalize_author_name(row["author"])
+        if canonical == "André Snellings":
+            groups.setdefault((row["game_date"], canonical, row["raw_text"]), []).append(row)
+
+    for (_, canonical, _), rows in groups.items():
+        keeper = min(rows, key=lambda row: row["id"])
+        settled = min(
+            (row for row in rows if row["status"] in ("win", "loss", "push")),
+            key=lambda row: row["id"],
+            default=None,
+        )
+        duplicates = [row["id"] for row in rows if row["id"] != keeper["id"]]
+        if duplicates:
+            if settled and keeper["status"] == "pending":
+                conn.execute(
+                    """
+                    UPDATE picks
+                    SET status = ?, actual_value = ?, profit_units = ?, graded_at = ?,
+                        rationale = COALESCE(NULLIF(rationale, ''), ?)
+                    WHERE id = ?
+                    """,
+                    (
+                        settled["status"],
+                        settled["actual_value"],
+                        settled["profit_units"],
+                        settled["graded_at"],
+                        settled["rationale"],
+                        keeper["id"],
+                    ),
+                )
+            placeholders = ",".join("?" for _ in duplicates)
+            conn.execute(f"DELETE FROM picks WHERE id IN ({placeholders})", duplicates)
+        if keeper["author"] != canonical:
+            conn.execute("UPDATE picks SET author = ? WHERE id = ?", (canonical, keeper["id"]))
+
+    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +193,7 @@ def init_db(db_path: Path) -> sqlite3.Connection:
         );
         """
     )
+    migrate_author_names(conn)
     conn.commit()
     return conn
 
@@ -366,6 +434,19 @@ def all_games_final(events: List[Dict[str, Any]]) -> bool:
     return True
 
 
+def is_pregame_window(
+    now_utc: dt.datetime,
+    first_game_utc: dt.datetime,
+    minutes_before: int = 30,
+) -> bool:
+    target_utc = first_game_utc - dt.timedelta(minutes=minutes_before)
+    return target_utc - dt.timedelta(minutes=15) <= now_utc <= target_utc + dt.timedelta(minutes=15)
+
+
+def is_hourly_settle_check(now_utc: dt.datetime, first_game_utc: dt.datetime) -> bool:
+    return first_game_utc <= now_utc and now_utc.minute <= 10
+
+
 def discover_daily_article_url(fallback_url: str = DEFAULT_ARTICLE_URL) -> str:
     """
     Use ESPN's news API to locate the latest daily fantasy basketball tips /
@@ -450,6 +531,7 @@ def parse_espn_article(page_html: str, default_date: str) -> Dict[str, Any]:
     # Strip trailing ", ESPN" or leading "By "
     author = re.sub(r"^By\s+", "", author, flags=re.I)
     author = re.sub(r",?\s*ESPN.*$", "", author, flags=re.I).strip()
+    author = canonicalize_author_name(author)
 
     # Published timestamp
     published_at: Optional[str] = None
@@ -595,6 +677,7 @@ def parse_espn_article(page_html: str, default_date: str) -> Dict[str, Any]:
 def save_article_data(
     conn: sqlite3.Connection, url: str, parsed: Dict[str, Any]
 ) -> int:
+    parsed["author"] = canonicalize_author_name(parsed["author"])
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     conn.execute(
         """
@@ -2146,76 +2229,6 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
     transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
     z-index: 0;
   }}
-  .market-pill {{
-    position: relative;
-    display: inline-grid;
-    grid-template-columns: 1fr 1fr;
-    padding: 4px;
-    border-radius: 999px;
-    background: var(--tint);
-    border: 1px solid var(--rule);
-    margin: 2px 0 12px;
-  }}
-  .market-pill-slider {{
-    position: absolute;
-    top: 4px;
-    left: 4px;
-    width: calc(50% - 4px);
-    height: calc(100% - 8px);
-    border-radius: 999px;
-    background: var(--ink);
-    box-shadow: 0 2px 8px rgba(24, 24, 22, 0.16);
-    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-    z-index: 0;
-  }}
-  .market-pill[data-market="kalshi"] .market-pill-slider {{
-    transform: translateX(100%);
-  }}
-  .market-pill-btn {{
-    position: relative;
-    z-index: 1;
-    appearance: none;
-    border: none;
-    background: transparent;
-    color: var(--muted);
-    font-family: var(--font-sans);
-    font-size: 0.78rem;
-    font-weight: 500;
-    padding: 6px 14px;
-    border-radius: 999px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: color 0.18s ease;
-  }}
-  .market-pill-btn.active {{ color: var(--bg); }}
-  .kalshi-tag {{
-    display: inline-block;
-    margin-top: 6px;
-    font-family: var(--font-mono);
-    font-size: 0.71rem;
-    padding: 3px 9px;
-    border-radius: 999px;
-    border: 1px solid var(--win);
-    color: var(--win);
-  }}
-  .kalshi-tag.unsupported {{
-    border-color: var(--rule);
-    color: var(--muted);
-  }}
-  .kalshi-modal-box {{
-    display: none;
-    padding: 12px 0 14px;
-    border-bottom: 1px solid var(--rule);
-  }}
-  .kalshi-modal-box.open {{ display: block; }}
-  .kalshi-row {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-top: 8px;
-  }}
   .modal-pill[data-mode="flat_pct"] .modal-pill-slider {{
     transform: translateX(100%);
   }}
@@ -2454,8 +2467,8 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
   <div id="pageToday" class="page">
     <header>
       <div>
-        <h1>Today's Bets</h1>
-        <div class="subtitle" id="todaySubtitle">Pending picks matching your Backtest criteria</div>
+        <h1>Today's Dashboard</h1>
+        <div class="subtitle" id="todaySubtitle">Your picks, account, and logged bets</div>
       </div>
       <div class="hdr-right">
         <div class="updated" id="todayUpdatedAt"></div>
@@ -2475,6 +2488,7 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
       <button type="button" class="preset-btn" onclick="switchTab('backtest')">Edit criteria in Backtest →</button>
     </div>
 
+    <div class="section-head"><h2>Account snapshot</h2></div>
     <section class="kpi-grid" id="acctKpis"></section>
 
     <section class="block">
@@ -2482,12 +2496,8 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
         <h2>Matching Picks</h2>
         <div class="updated" id="todayMatchCount"></div>
       </div>
-      <div class="market-pill" id="marketPill" data-market="sportsbook" role="group" aria-label="Market mode">
-        <div class="market-pill-slider"></div>
-        <button type="button" class="market-pill-btn active" id="mktSportsbook" onclick="setMarketMode('sportsbook')">Sportsbook</button>
-        <button type="button" class="market-pill-btn" id="mktKalshi" onclick="setMarketMode('kalshi')">Kalshi (Webull)</button>
-      </div>
       <div class="updated" id="todayCriteriaSummary" style="margin-bottom:10px;"></div>
+      <div class="updated" style="margin-bottom:14px;">Odds shown are from the ESPN article, not live Webull quotes. Confirm the market and line in your broker before betting.</div>
       <div id="todayMatchingList" class="today-list"></div>
     </section>
 
@@ -2509,7 +2519,7 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
         <h2>Your Logged Bets</h2>
         <div class="updated" id="myBetsCount"></div>
       </div>
-      <div class="updated" style="margin:-4px 0 10px;">Auto-settles from official NBA box scores 30m after the last game ends (no manual W/L changes)</div>
+      <div class="updated" style="margin:-4px 0 10px;">NBA results are checked hourly after the first tipoff and settle when box scores are final.</div>
       <div style="overflow-x:auto;">
         <table id="myBetsTable">
           <thead>
@@ -2540,12 +2550,6 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
       </div>
       <div class="updated" id="btUpdatedAt"></div>
     </header>
-
-    <div class="market-pill" id="btMarketPill" data-market="sportsbook" role="group" aria-label="Backtest market mode" style="margin-bottom:16px;">
-      <div class="market-pill-slider"></div>
-      <button type="button" class="market-pill-btn active" id="btMktSportsbook" onclick="setMarketMode('sportsbook')">Sportsbook</button>
-      <button type="button" class="market-pill-btn" id="btMktKalshi" onclick="setMarketMode('kalshi')">Kalshi (Webull)</button>
-    </div>
 
     <section class="bt-controls">
       <div class="bt-field">
@@ -2633,16 +2637,6 @@ def generate_dashboard(conn: sqlite3.Connection, output_path: Path) -> Path:
     </div>
     <div class="today-rationale" id="bmRationale" style="margin-top:12px;"></div>
     <div class="modal-stats" id="bmStats"></div>
-    <div class="kalshi-modal-box" id="bmKalshiBox">
-      <div class="m-stat-label">Webull / Kalshi Milestone Tier</div>
-      <div class="kalshi-row">
-        <div class="modal-chips" id="bmKalshiTiers" style="margin-top:0;"></div>
-        <label style="font-family:var(--font-mono);font-size:0.74rem;color:var(--muted);display:flex;align-items:center;gap:6px;">
-          Price (¢)
-          <input id="bmKalshiCents" type="number" min="1" max="99" step="1" value="53" class="bet-stake-in" style="width:52px;" />
-        </label>
-      </div>
-    </div>
     <div class="modal-stake-box">
       <div class="modal-pill" id="bmPill" data-mode="flat_dollar">
         <div class="modal-pill-slider"></div>
@@ -3408,85 +3402,14 @@ function renderEquityChart(points, startBal, svgId = "btEquitySvg", tipId = "btT
   }});
 }}
 
-const MARKET_MODE_KEY = "espn_nba_market_mode_v1";
-let marketMode = "sportsbook";
-try {{
-  const savedMkt = localStorage.getItem(MARKET_MODE_KEY);
-  if (savedMkt === "kalshi" || savedMkt === "sportsbook") marketMode = savedMkt;
-}} catch (e) {{}}
-
-function setMarketMode(mode) {{
-  marketMode = mode === "kalshi" ? "kalshi" : "sportsbook";
-  try {{ localStorage.setItem(MARKET_MODE_KEY, marketMode); }} catch (e) {{}}
-  const btPill = document.getElementById("btMarketPill");
-  if (btPill) btPill.setAttribute("data-market", marketMode);
-  const btSb = document.getElementById("btMktSportsbook");
-  const btKa = document.getElementById("btMktKalshi");
-  if (btSb) btSb.classList.toggle("active", marketMode === "sportsbook");
-  if (btKa) btKa.classList.toggle("active", marketMode === "kalshi");
-  runBacktest();
-}}
-
-function oddsToCents(odds) {{
-  const o = (odds === null || odds === undefined || odds === 0) ? -110 : Number(odds);
-  const prob = o > 0 ? 100 / (o + 100) : Math.abs(o) / (Math.abs(o) + 100);
-  return Math.max(1, Math.min(99, Math.round(prob * 100)));
-}}
-
-function centsToOdds(cents) {{
-  const c = Math.max(1, Math.min(99, Math.round(Number(cents) || 53)));
-  if (c >= 50) return -Math.round((c / (100 - c)) * 100);
-  return Math.round(((100 - c) / c) * 100);
-}}
-
-function parsePickLine(p) {{
-  if (p.line !== null && p.line !== undefined && !Number.isNaN(Number(p.line))) return Number(p.line);
-  const m = (p.raw_text || "").match(/(\\d+(?:\\.5)?)\\+?\\s*(?:points?|pts|rebounds?|rebs?|assists?|asts?|3-pointers?|3s|threes)/i);
-  return m ? Number(m[1]) : null;
-}}
-
-function mapToKalshi(p) {{
-  const bt = p.bet_type || "";
-  const line = parsePickLine(p);
-  const cents = oddsToCents(p.odds);
-  const entity = p.entity_name || (p.raw_text || "").split(/\\s+OVER|\\s+UNDER|\\s+\\d+\\+/i)[0];
-  let step = null, unit = "", minTier = 1;
-  if (bt === "Player Prop - Points") {{ step = 5; unit = "pts"; minTier = 5; }}
-  else if (bt === "Player Prop - Rebounds") {{ step = 2; unit = "reb"; minTier = 4; }}
-  else if (bt === "Player Prop - Assists") {{ step = 2; unit = "ast"; minTier = 2; }}
-  else if (bt === "Player Prop - 3-Pointers") {{ step = 1; unit = "3pm"; minTier = 1; }}
-  else if (bt === "Player Prop - PRA") {{ step = 5; unit = "pts+reb+ast"; minTier = 10; }}
-  else if (bt === "Spread") {{
-    return {{ supported: false, reason: "Use Game Winner YES/NO on Kalshi", cents, tiers: [] }};
-  }} else {{
-    return {{ supported: false, reason: "P+R / P+A — not a standard Kalshi tab", cents, tiers: [] }};
-  }}
-  if (line === null) {{
-    return {{ supported: false, reason: "No numeric line found", cents, tiers: [] }};
-  }}
-  const low = Math.max(minTier, Math.floor(line / step) * step);
-  const high = Math.max(minTier, Math.ceil(line / step) * step);
-  const tiers = low === high ? [`${{low}}+ ${{unit}}`] : [`${{low}}+ ${{unit}}`, `${{high}}+ ${{unit}}`];
-  const recommended = tiers[0];
-  return {{ supported: true, entity, unit, step, cents, tiers, recommended, line }};
-}}
-
 function runBacktest() {{
   const startBal = Math.max(10, Number(document.getElementById("btBankroll").value) || 1000);
   const stakeParam = Math.max(0.1, Number(document.getElementById("btStake").value) || 50);
   const minOdds = Number(document.getElementById("btMaxOdds").value);
 
-  const btPill = document.getElementById("btMarketPill");
-  if (btPill) btPill.setAttribute("data-market", marketMode);
-  const btSb = document.getElementById("btMktSportsbook");
-  const btKa = document.getElementById("btMktKalshi");
-  if (btSb) btSb.classList.toggle("active", marketMode === "sportsbook");
-  if (btKa) btKa.classList.toggle("active", marketMode === "kalshi");
-
   const filtered = gradedAll
     .filter(p => {{
       if (!selectedPairs.has(`${{p.author}}|||${{p.bet_type}}`)) return false;
-      if (marketMode === "kalshi" && !mapToKalshi(p).supported) return false;
       const od = (p.odds === null || p.odds === undefined) ? -110 : Number(p.odds);
       if (minOdds > -9000 && od < minOdds) return false;
       return true;
@@ -3537,12 +3460,8 @@ function runBacktest() {{
     `<div class="kpi"><div class="kpi-label">${{k.label}}</div><div class="kpi-val">${{k.val}}</div><div class="kpi-sub">${{k.sub}}</div></div>`
   ).join("");
 
-  document.getElementById("btCurveNote").textContent = marketMode === "kalshi"
-    ? `${{filtered.length}} Kalshi-eligible simulated bets`
-    : `${{filtered.length}} simulated bets`;
-  document.getElementById("btLedgerCount").textContent = marketMode === "kalshi"
-    ? `${{ledgerRows.length}} Kalshi bets`
-    : `${{ledgerRows.length}} bets`;
+  document.getElementById("btCurveNote").textContent = `${{filtered.length}} simulated bets`;
+  document.getElementById("btLedgerCount").textContent = `${{ledgerRows.length}} bets`;
   renderEquityChart(points, startBal);
   renderSimAuthorCards(ledgerRows);
 }}
@@ -3624,9 +3543,9 @@ function renderSimAuthorCards(ledgerRows) {{
                 ${{visibleBets.map(r => `
                   <tr>
                     <td class="num" style="text-align:left;padding-right:12px;">${{r.game_date}}</td>
-                    <td>${{r.raw_text}}${{marketMode === "kalshi" ? (() => {{ const km = mapToKalshi(r); return km.supported ? ` <span class="node-count">[${{km.recommended}}]</span>` : ""; }})() : ""}}</td>
+                    <td>${{r.raw_text}}</td>
                     <td>${{r.bet_type}}</td>
-                    <td class="num">${{marketMode === "kalshi" ? `${{oddsToCents(r.odds)}}¢` : fmtOdds(r.odds)}}</td>
+                    <td class="num">${{fmtOdds(r.odds)}}</td>
                     <td class="num">${{fmtMoney(r.risk)}}</td>
                     <td><span class="badge ${{r.status}}">${{r.status}}</span></td>
                     <td class="num ${{r.profit >= 0 ? "pos" : "neg"}}">${{fmtSignedMoney(r.profit)}}</td>
@@ -3711,12 +3630,31 @@ function pickKey(p) {{
   return `${{p.game_date}}|||${{p.author}}|||${{p.raw_text}}`;
 }}
 
+function normalizedAuthorKey(author) {{
+  return String(author || "")
+    .replace(/\uFFFD/g, "e")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z]/gi, "")
+    .toLowerCase();
+}}
+
 function syncMyBetsWithData() {{
   let changed = false;
   const byId = new Map(DATA.picks.map(p => [p.id, p]));
-  const byKey = new Map(DATA.picks.map(p => [pickKey(p), p]));
+  const byIdentity = new Map(DATA.picks.map(p => [
+    `${{p.game_date}}|||${{normalizedAuthorKey(p.author)}}|||${{p.raw_text}}`,
+    p
+  ]));
   myAccount.bets.forEach(b => {{
-    const match = byId.get(b.pickId) || byKey.get(b.key);
+    const identity = `${{b.game_date}}|||${{normalizedAuthorKey(b.author)}}|||${{b.raw_text}}`;
+    const match = byId.get(b.pickId) || byIdentity.get(identity);
+    if (match && (b.key !== pickKey(match) || b.author !== match.author || b.pickId !== match.id)) {{
+      b.key = pickKey(match);
+      b.author = match.author;
+      b.pickId = match.id;
+      changed = true;
+    }}
     if (match && (match.status === "win" || match.status === "loss" || match.status === "push") && b.status !== match.status) {{
       b.status = match.status;
       b.rationale = match.rationale || b.rationale || "";
@@ -3840,9 +3778,7 @@ function renderMyAccount() {{
           <td class="num">${{fmtMoney(b.stake)}}</td>
           <td><span class="badge ${{b.status}}">${{(b.status === "push" && (b.rationale || "").includes("[Voided:")) ? "void" : b.status}}</span></td>
           <td class="num">${{pTxt}}</td>
-          <td class="num">
-            ${{b.status === "pending" ? `<button type="button" class="s-btn" title="Remove pending bet" onclick="removeMyBet('${{escKey}}')">×</button>` : ""}}
-          </td>
+          <td class="num"><button type="button" class="s-btn" title="Remove logged bet" onclick="removeMyBet('${{escKey}}')">×</button></td>
         </tr>`;
     }}).join("");
   }}
@@ -3889,16 +3825,8 @@ function renderTodayBets() {{
   const stakeUnit = sizeMode === "flat_dollar" ? fmtMoney(stakeParam) : `${{stakeParam}}% of ${{fmtMoney(startBal)}}`;
   const oddsLabel = minOdds > -9000 ? `${{fmtOdds(minOdds)}} or better` : "All odds";
 
-  const mktPill = document.getElementById("marketPill");
-  if (mktPill) mktPill.setAttribute("data-market", marketMode);
-  const mktSb = document.getElementById("mktSportsbook");
-  const mktKa = document.getElementById("mktKalshi");
-  if (mktSb) mktSb.classList.toggle("active", marketMode === "sportsbook");
-  if (mktKa) mktKa.classList.toggle("active", marketMode === "kalshi");
-
-  document.getElementById("todayCriteriaSummary").textContent = marketMode === "kalshi"
-    ? `Kalshi (Webull) mode · Points &amp; PRA by 5+, Rebounds &amp; Assists by 2+, 3PM by 1+ · Price in ¢`
-    : `Filtered by Backtest: ${{selectedPairs.size}} author/type selections · Suggested stake ${{stakeUnit}} · Odds ${{oddsLabel}}`;
+  document.getElementById("todayCriteriaSummary").textContent =
+    `Backtest filters: ${{selectedPairs.size}} author/type selections · Suggested stake ${{stakeUnit}} · Odds ${{oddsLabel}}`;
 
   const pending = DATA.picks
     .filter(p => p.status === "pending")
@@ -3921,16 +3849,13 @@ function renderTodayBets() {{
     const od = (p.odds === null || p.odds === undefined) ? -110 : Number(p.odds);
     const pairOk = selectedPairs.has(`${{p.author}}|||${{p.bet_type}}`);
     const oddsOk = !(minOdds > -9000 && od < minOdds);
-    const km = mapToKalshi(p);
-    const kalshiOk = (marketMode !== "kalshi") || km.supported;
-    if (pairOk && oddsOk && kalshiOk) {{
+    if (pairOk && oddsOk) {{
       const potentialWin = Math.round(oddsProfit(cleanStake, od) * 100) / 100;
       matching.push({{ ...p, odds: od, stake: cleanStake, potentialWin }});
     }} else {{
       const reasons = [];
       if (!pairOk) reasons.push("Author / bet type unchecked");
       if (!oddsOk) reasons.push(`Odds below ${{fmtOdds(minOdds)}}`);
-      if (!kalshiOk) reasons.push(km.reason);
       excluded.push({{ ...p, odds: od, reason: reasons.join(" · ") }});
     }}
   }});
@@ -3951,21 +3876,13 @@ function renderTodayBets() {{
         <div class="today-item">
           <div class="today-main">
             <div class="today-pick">${{r.raw_text}}</div>
-            <div class="today-sub">${{r.author}} · ${{r.bet_type}} · ${{marketMode === "kalshi" ? `Est. ${{oddsToCents(r.odds)}}¢` : `Odds ${{fmtOdds(r.odds)}}`}}</div>
-            ${{marketMode === "kalshi" ? (() => {{
-              const km = mapToKalshi(r);
-              return km.supported
-                ? `<div class="kalshi-tag">Kalshi: ${{km.tiers.join(" or ")}} · ~${{km.cents}}¢</div>`
-                : `<div class="kalshi-tag unsupported">${{km.reason}}</div>`;
-            }})() : ""}}
+            <div class="today-sub">${{r.author}} · ${{r.bet_type}} · ESPN odds ${{fmtOdds(r.odds)}}</div>
             ${{r.rationale ? `<div class="today-rationale">${{r.rationale}}</div>` : ""}}
             ${{r.article_url ? `<a class="today-link" href="${{r.article_url}}" target="_blank" rel="noopener">Open ESPN article ↗</a>` : ""}}
           </div>
           <div class="today-nums">
             <div class="today-stake">Suggested ${{fmtMoney(r.stake)}}</div>
-            <div class="today-win">${{marketMode === "kalshi"
-              ? `${{Math.max(1, Math.floor(r.stake / (oddsToCents(r.odds) / 100)))}} contracts`
-              : `To win ${{fmtSignedMoney(r.potentialWin)}}`}}</div>
+            <div class="today-win">To win ${{fmtSignedMoney(r.potentialWin)}}</div>
             <div class="bet-act">
               ${{existing
                 ? `<span class="logged-pill">Logged · ${{fmtMoney(existing.stake)}}</span><button type="button" class="s-btn" onclick="removeMyBet('${{escKey}}')">Remove</button>`
@@ -3992,17 +3909,27 @@ function renderTodayBets() {{
           </div>
         </summary>
         <div class="today-list" style="border-top:1px solid var(--tint);">
-          ${{excluded.map(r => `
-            <div class="today-item" style="opacity:0.75;">
-              <div class="today-main">
-                <div class="today-pick" style="font-size:1.02rem;">${{r.raw_text}}</div>
-                <div class="today-sub">${{r.author}} · ${{r.bet_type}} · Odds ${{fmtOdds(r.odds)}}</div>
+          ${{excluded.map(r => {{
+            const key = pickKey(r);
+            const existing = myAccount.bets.find(b => b.key === key);
+            const escKey = key.replace(/'/g, "\\'");
+            return `
+              <div class="today-item">
+                <div class="today-main">
+                  <div class="today-pick" style="font-size:1.02rem;">${{r.raw_text}}</div>
+                  <div class="today-sub">${{r.author}} · ${{r.bet_type}} · ESPN odds ${{fmtOdds(r.odds)}}</div>
+                </div>
+                <div class="today-nums">
+                  <div class="reason-tag">${{r.reason}}</div>
+                  <div class="bet-act">
+                    ${{existing
+                      ? `<span class="logged-pill">Logged · ${{fmtMoney(existing.stake)}}</span><button type="button" class="s-btn" onclick="removeMyBet('${{escKey}}')">Remove</button>`
+                      : `<button type="button" class="log-bet-btn" onclick="openBetModal(${{r.id}})">Place Anyway</button>`}}
+                  </div>
+                </div>
               </div>
-              <div class="today-nums">
-                <div class="reason-tag">${{r.reason}}</div>
-              </div>
-            </div>
-          `).join("")}}
+            `;
+          }}).join("")}}
         </div>
       </details>
     `;
@@ -4013,7 +3940,6 @@ function renderTodayBets() {{
 
 let activeModalPickId = null;
 let modalStakeMode = "flat_dollar";
-let activeKalshiTier = null;
 
 function getAcctAvailable() {{
   let atRisk = 0, realized = 0;
@@ -4064,15 +3990,10 @@ function updateModalPayout() {{
   const stake = modalStakeMode === "flat_pct"
     ? Math.round((avail * (rawVal / 100.0)) * 100) / 100
     : Math.round(rawVal * 100) / 100;
-  const isKalshiActive = marketMode === "kalshi" && document.getElementById("bmKalshiBox").classList.contains("open");
-  const cents = isKalshiActive ? Math.max(1, Math.min(99, Math.round(Number(document.getElementById("bmKalshiCents").value) || 53))) : oddsToCents(od);
-  const effOdds = isKalshiActive ? centsToOdds(cents) : od;
-  const contracts = isKalshiActive ? Math.floor(stake / (cents / 100)) : 0;
-  const actualRisk = isKalshiActive ? Math.round(contracts * (cents / 100) * 100) / 100 : stake;
-  const winAmt = isKalshiActive ? Math.round((contracts - actualRisk) * 100) / 100 : Math.round(oddsProfit(stake, effOdds) * 100) / 100;
-  const payout = isKalshiActive ? contracts : Math.round((stake + winAmt) * 100) / 100;
-  const implied = isKalshiActive ? cents : (od > 0 ? (100 / (od + 100)) * 100 : (Math.abs(od) / (Math.abs(od) + 100)) * 100);
-  const after = Math.round((avail - actualRisk) * 100) / 100;
+  const winAmt = Math.round(oddsProfit(stake, od) * 100) / 100;
+  const payout = Math.round((stake + winAmt) * 100) / 100;
+  const implied = od > 0 ? (100 / (od + 100)) * 100 : (Math.abs(od) / (Math.abs(od) + 100)) * 100;
+  const after = Math.round((avail - stake) * 100) / 100;
   const afterCls = after < 0 ? "color:var(--loss);" : "";
 
   document.getElementById("bmPill").setAttribute("data-mode", modalStakeMode);
@@ -4083,12 +4004,7 @@ function updateModalPayout() {{
   document.getElementById("bmModePct").classList.toggle("active", modalStakeMode === "flat_pct");
   renderModalChips();
 
-  document.getElementById("bmPayout").innerHTML = isKalshiActive ? `
-    <div><span>Contracts</span><strong>${{contracts}} × ${{cents}}¢</strong></div>
-    <div><span>To Win</span><strong class="pos">${{fmtSignedMoney(winAmt)}}</strong></div>
-    <div><span>Max Payout</span><strong>${{fmtMoney(payout)}}</strong></div>
-    <div><span>Cash After</span><strong style="${{afterCls}}">${{fmtMoney(after)}}</strong></div>
-  ` : `
+  document.getElementById("bmPayout").innerHTML = `
     <div><span>To Win</span><strong class="pos">${{fmtSignedMoney(winAmt)}}</strong></div>
     <div><span>Total Payout</span><strong>${{fmtMoney(payout)}}</strong></div>
     <div><span>Cash After</span><strong style="${{afterCls}}">${{fmtMoney(after)}}</strong></div>
@@ -4119,27 +4035,6 @@ function openBetModal(pickId) {{
     statChipHtml(`${{p.author}}`, authRow) +
     statChipHtml(`${{p.bet_type.replace("Player Prop - ", "")}}`, typeRow) +
     statChipHtml("This Combo", comboRow);
-
-  const kBox = document.getElementById("bmKalshiBox");
-  const km = mapToKalshi(p);
-  if (marketMode === "kalshi" && km.supported) {{
-    kBox.classList.add("open");
-    activeKalshiTier = km.recommended;
-    document.getElementById("bmKalshiCents").value = km.cents;
-    document.getElementById("bmKalshiTiers").innerHTML = km.tiers.map(t =>
-      `<button type="button" class="m-chip ${{t === activeKalshiTier ? "active" : ""}}" data-tier="${{t}}">${{t}}</button>`
-    ).join("");
-    document.querySelectorAll("#bmKalshiTiers .m-chip").forEach(btn => {{
-      btn.addEventListener("click", () => {{
-        activeKalshiTier = btn.getAttribute("data-tier");
-        document.querySelectorAll("#bmKalshiTiers .m-chip").forEach(b => b.classList.toggle("active", b === btn));
-        updateModalPayout();
-      }});
-    }});
-  }} else {{
-    kBox.classList.remove("open");
-    activeKalshiTier = null;
-  }}
 
   updateModalPayout();
   document.getElementById("betModal").classList.add("open");
@@ -4175,28 +4070,16 @@ document.getElementById("bmModePct").addEventListener("click", () => {{
   updateModalPayout();
 }});
 document.getElementById("bmStakeInput").addEventListener("input", updateModalPayout);
-document.getElementById("bmKalshiCents").addEventListener("input", updateModalPayout);
 document.getElementById("bmConfirm").addEventListener("click", () => {{
   if (activeModalPickId === null) return;
-  const p = DATA.picks.find(x => x.id === activeModalPickId);
   const avail = getAcctAvailable();
   const rawVal = Math.max(0.1, Number(document.getElementById("bmStakeInput").value) || 0);
   const baseStake = modalStakeMode === "flat_pct"
     ? Math.round((avail * (rawVal / 100.0)) * 100) / 100
     : Math.round(rawVal * 100) / 100;
-  const isKalshiActive = marketMode === "kalshi" && document.getElementById("bmKalshiBox").classList.contains("open");
   const pid = activeModalPickId;
-  if (isKalshiActive && p) {{
-    const cents = Math.max(1, Math.min(99, Math.round(Number(document.getElementById("bmKalshiCents").value) || 53)));
-    const contracts = Math.max(1, Math.floor(baseStake / (cents / 100)));
-    const exactRisk = Math.round(contracts * (cents / 100) * 100) / 100;
-    const label = `${{p.entity_name || p.raw_text}} ${{activeKalshiTier || ""}} (${{contracts}}×${{cents}}¢ Kalshi)`.trim();
-    closeBetModal();
-    logMyBet(pid, exactRisk, centsToOdds(cents), label);
-  }} else {{
-    closeBetModal();
-    logMyBet(pid, baseStake);
-  }}
+  closeBetModal();
+  logMyBet(pid, baseStake);
 }});
 
 const _origRunBacktest = runBacktest;
@@ -4231,10 +4114,12 @@ def run_once(
     ignore_window: bool = False,
     wait_until_window: bool = False,
     minutes_before: int = 30,
+    scheduled_pregame: bool = False,
 ) -> None:
     conn = init_db(db_path)
-    today_local = dt.datetime.now().strftime("%Y%m%d")
-    today_iso = dt.datetime.now().strftime("%Y-%m-%d")
+    now_eastern = dt.datetime.now(dt.timezone.utc).astimezone(NBA_TIMEZONE)
+    today_local = now_eastern.strftime("%Y%m%d")
+    today_iso = now_eastern.strftime("%Y-%m-%d")
 
     first_game_utc: Optional[dt.datetime] = None
     target_check_utc: Optional[dt.datetime] = None
@@ -4285,7 +4170,11 @@ def run_once(
             dt.datetime.now(dt.timezone.utc).isoformat(),
             added,
             graded,
-            f"Author: {parsed['author']} | Parsed {len(parsed['picks'])} picks",
+            (
+                "Scheduled pregame fetch | "
+                if scheduled_pregame
+                else ""
+            ) + f"Author: {parsed['author']} | Parsed {len(parsed['picks'])} picks",
         ),
     )
     conn.commit()
@@ -4304,7 +4193,9 @@ def run_postgame_settle(
 ) -> int:
     """Wait until minutes_after the last NBA game finishes, then settle picks & rebuild dashboard."""
     conn = init_db(db_path)
-    target_yyyymmdd = game_date_yyyymmdd or dt.datetime.now().strftime("%Y%m%d")
+    target_yyyymmdd = game_date_yyyymmdd or dt.datetime.now(
+        dt.timezone.utc
+    ).astimezone(NBA_TIMEZONE).strftime("%Y%m%d")
     target_iso = f"{target_yyyymmdd[:4]}-{target_yyyymmdd[4:6]}-{target_yyyymmdd[6:8]}"
     events = get_nba_games(target_yyyymmdd)
 
@@ -4344,6 +4235,95 @@ def run_postgame_settle(
     return graded
 
 
+def run_scheduled_check(
+    db_path: Path,
+    dashboard_path: Path,
+    article_url: str,
+    minutes_before: int = 30,
+) -> None:
+    """Run the pregame fetch near tipoff and settle pending picks hourly during the slate."""
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    now_eastern = now_utc.astimezone(NBA_TIMEZONE)
+    game_date = now_eastern.strftime("%Y%m%d")
+    game_date_iso = f"{game_date[:4]}-{game_date[4:6]}-{game_date[6:8]}"
+    conn = init_db(db_path)
+    events = get_nba_games(game_date)
+    first_game_utc = get_first_game_time_utc(events)
+    if first_game_utc:
+        if is_pregame_window(now_utc, first_game_utc, minutes_before):
+            fetched = conn.execute(
+                "SELECT 1 FROM runs WHERE run_date = ? AND notes LIKE 'Scheduled pregame fetch%' LIMIT 1",
+                (game_date_iso,),
+            ).fetchone()
+            if not fetched:
+                run_once(
+                    db_path=db_path,
+                    dashboard_path=dashboard_path,
+                    article_url=article_url,
+                    ignore_window=True,
+                    scheduled_pregame=True,
+                )
+
+    if not events:
+        print(f"[{game_date_iso}] No NBA games scheduled today.")
+
+    if now_utc.minute <= 10:
+        candidate_dates = [
+            now_eastern.date(),
+            now_eastern.date() - dt.timedelta(days=1),
+        ]
+        for candidate_date in candidate_dates:
+            candidate_iso = candidate_date.isoformat()
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM picks WHERE game_date = ? AND status = 'pending'",
+                (candidate_iso,),
+            ).fetchone()[0]
+            if not pending:
+                continue
+            candidate_yyyymmdd = candidate_date.strftime("%Y%m%d")
+            candidate_events = (
+                events
+                if candidate_yyyymmdd == game_date
+                else get_nba_games(candidate_yyyymmdd)
+            )
+            candidate_first_game = get_first_game_time_utc(candidate_events)
+            if (
+                not candidate_first_game
+                or not is_hourly_settle_check(now_utc, candidate_first_game)
+            ):
+                continue
+
+            hour_marker = now_utc.replace(minute=0, second=0, microsecond=0).isoformat()
+            settled_this_hour = conn.execute(
+                "SELECT 1 FROM runs WHERE run_date = ? AND notes = ? LIMIT 1",
+                (candidate_iso, f"Scheduled hourly settle {hour_marker}"),
+            ).fetchone()
+            if settled_this_hour:
+                continue
+
+            graded = settle_pending_picks(conn)
+            if graded:
+                dash = generate_dashboard(conn, dashboard_path)
+                conn.execute(
+                    """
+                    INSERT INTO runs (run_date, executed_at, picks_added, picks_graded, notes)
+                    VALUES (?, ?, 0, ?, ?)
+                    """,
+                    (
+                        candidate_iso,
+                        now_utc.isoformat(),
+                        graded,
+                        f"Scheduled hourly settle {hour_marker}",
+                    ),
+                )
+                conn.commit()
+                print(
+                    f"[{candidate_iso}] Hourly settle: graded {graded} picks | "
+                    f"Dashboard: {dash}"
+                )
+            break
+
+
 def run_daily_loop(
     db_path: Path,
     dashboard_path: Path,
@@ -4357,7 +4337,7 @@ def run_daily_loop(
         f"({minutes_before}m before first tipoff, {minutes_after}m after last final)..."
     )
     while True:
-        today_local = dt.datetime.now()
+        today_local = dt.datetime.now(dt.timezone.utc).astimezone(NBA_TIMEZONE)
         today_yyyymmdd = today_local.strftime("%Y%m%d")
         today_iso = today_local.strftime("%Y-%m-%d")
         try:
@@ -4384,7 +4364,7 @@ def run_daily_loop(
             print(f"[{today_iso}] Error in daily loop: {exc}")
 
         # Sleep until 06:00 local time the next morning
-        now = dt.datetime.now()
+        now = dt.datetime.now(dt.timezone.utc).astimezone(NBA_TIMEZONE)
         next_day = (now + dt.timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0)
         sleep_secs = max(60, (next_day - now).total_seconds())
         print(f"[{today_iso}] Sleeping {int(sleep_secs // 60)}m until {next_day.isoformat()}...")
@@ -4404,10 +4384,20 @@ def main() -> None:
     parser.add_argument("--wait", action="store_true", help="Sleep until 30 min before today's first NBA game")
     parser.add_argument("--now", action="store_true", help="Fetch immediately without checking game schedule")
     parser.add_argument("--settle-only", action="store_true", help="Only settle pending picks & rebuild dashboard")
+    parser.add_argument("--scheduled-check", action="store_true", help="Check game times and run scheduled tracker work")
     parser.add_argument("--postgame-wait", action="store_true", help="Sleep until 30 min after last game, then settle")
     parser.add_argument("--dashboard-only", action="store_true", help="Only rebuild dashboard.html from SQLite")
     parser.add_argument("--grade", nargs=2, metavar=("PICK_ID", "STATUS"), help="Manually grade a pick: win|loss|push")
     args = parser.parse_args()
+
+    if args.scheduled_check:
+        run_scheduled_check(
+            db_path=args.db,
+            dashboard_path=args.dashboard,
+            article_url=args.url,
+            minutes_before=args.minutes_before,
+        )
+        return
 
     conn = init_db(args.db)
     if args.grade:

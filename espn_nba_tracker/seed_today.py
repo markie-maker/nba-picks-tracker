@@ -7,7 +7,12 @@ Seeds nba_picks.db with verified ESPN fantasy & betting picks from Dec 10–21, 
 
 import datetime as dt
 from pathlib import Path
-from tracker import calculate_profit_units, generate_dashboard, init_db
+from tracker import (
+    calculate_profit_units,
+    canonicalize_author_name,
+    generate_dashboard,
+    init_db,
+)
 
 ARTICLES = [
     {
@@ -516,6 +521,7 @@ if __name__ == "__main__":
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     added = 0
     for art in ARTICLES:
+        author = canonicalize_author_name(art["author"])
         conn.execute(
             """
             INSERT INTO articles (article_date, url, title, author, published_at, fetched_at)
@@ -530,7 +536,7 @@ if __name__ == "__main__":
                 art["article_date"],
                 art["url"],
                 art["title"],
-                art["author"],
+                author,
                 art["published_at"],
                 now_iso,
             ),
@@ -553,7 +559,7 @@ if __name__ == "__main__":
                 (
                     article_id,
                     art["article_date"],
-                    art["author"],
+                    author,
                     p["bet_type"],
                     p["entity_name"],
                     p["selection"],
