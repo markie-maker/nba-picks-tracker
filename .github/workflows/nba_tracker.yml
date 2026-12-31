@@ -2,10 +2,8 @@ name: NBA Picks Tracker
 
 on:
   schedule:
-    # Check every 15 minutes near the earliest NBA tipoffs.
-    - cron: '*/15 15-23,0-3 * 1-6,10-12 *'
-    # Continue grading hourly after late games have started.
-    - cron: '0 4-12 * 1-6,10-12 *'
+    # Roughly 9 AM–10 PM Pacific during NBA season (UTC shifts by one hour in summer).
+    - cron: '0 0-6,17-23 * * *'
   workflow_dispatch:
 
 permissions:
@@ -34,10 +32,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run tracker schedule check or manual update
+      - name: Run hourly tracker update or manual fetch
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            python3 tracker.py --scheduled-check --minutes-before 30
+            python3 tracker.py --hourly-update
           else
             python3 tracker.py --now
           fi

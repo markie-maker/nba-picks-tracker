@@ -69,8 +69,8 @@ python3 tracker.py --postgame-wait
 
 ## Cloud Automation — GitHub Actions
 
-The repository's root `.github/workflows/nba_tracker.yml` checks ESPN's scoreboard every 15 minutes near the earliest NBA tipoffs, then fetches the article once in the window around 30 minutes before Game 1. GitHub's scheduler is best-effort, so the fetch can be up to 15 minutes early or late. Starting at the first tipoff, hourly checks grade any completed picks. These checks use the NBA date in Eastern Time and skip dates without games.
+The repository's root `.github/workflows/nba_tracker.yml` runs hourly, roughly 9 AM–10 PM Pacific Standard Time. Each run checks the current and previous Eastern dates for an NBA slate; when games are scheduled it fetches the latest ESPN picks, grades any completed picks, and rebuilds the dashboard. Dates without games are skipped. GitHub cron uses UTC, so during daylight saving time the run window shifts one hour later locally.
 
-When the tracker changes `nba_picks.db` or `dashboard.html`, it commits those files and explicitly starts the Pages workflow. The Pages workflow publishes `espn_nba_tracker/`, including its `index.html` redirect and generated dashboard. No deployment runs for no-op schedule checks.
+When the tracker changes `nba_picks.db` or `dashboard.html`, it commits those files and explicitly starts the Pages workflow. The Pages workflow publishes `espn_nba_tracker/`, including its `index.html` redirect and generated dashboard. No deployment runs for no-op checks.
 
 To enable deployment, go to **Settings → Pages → Build and deployment** and set **Source** to **GitHub Actions**. The tracker workflow needs repository workflow permissions to write contents and dispatch the Pages workflow. You can trigger a fetch anytime from **Actions → NBA Picks Tracker → Run workflow**.

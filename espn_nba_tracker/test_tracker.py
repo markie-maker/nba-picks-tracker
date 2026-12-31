@@ -1,14 +1,13 @@
-import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tracker import (
     canonicalize_author_name,
     init_db,
-    is_hourly_settle_check,
-    is_pregame_window,
     migrate_author_names,
+    run_hourly_update,
 )
 
 
@@ -59,42 +58,37 @@ class AuthorNormalizationTests(unittest.TestCase):
             conn.close()
 
 
-class ScheduleWindowTests(unittest.TestCase):
-    def test_pregame_window_accounts_for_quarter_hour_cron_granularity(self):
-        first_game = dt.datetime(2026, 12, 29, 1, 0, tzinfo=dt.timezone.utc)
-        self.assertTrue(
-            is_pregame_window(
-                dt.datetime(2026, 12, 29, 0, 15, tzinfo=dt.timezone.utc),
-                first_game,
-            )
-        )
-        self.assertFalse(
-            is_pregame_window(
-                dt.datetime(2026, 12, 29, 0, 46, tzinfo=dt.timezone.utc),
-                first_game,
-            )
+class HourlyUpdateTests(unittest.TestCase):
+    def test_skips_update_when_there_are_no_games(self):
+        with patch("tracker.get_nba_games", return_value=[]), patch(
+            "tracker.run_once"
+        ) as run_once:
+            run_hourly_update(Path("picks.db"), Path("dashboard.html"), "article")
+
+        run_once.assert_not_called()
+
+    def test_fetches_and_settles_when_games_are_scheduled(self):
+        db_path = Path("picks.db")
+        dashboard_path = Path("dashboard.html")
+        with patch("tracker.get_nba_games", return_value=[{}]), patch(
+            "tracker.run_once"
+        ) as run_once:
+            run_hourly_update(db_path, dashboard_path, "article")
+
+        run_once.assert_called_once_with(
+            db_path=db_path,
+            dashboard_path=dashboard_path,
+            article_url="article",
+            ignore_window=True,
         )
 
-    def test_hourly_settle_runs_after_tipoff_at_hour_boundary(self):
-        first_game = dt.datetime(2026, 12, 29, 1, 0, tzinfo=dt.timezone.utc)
-        self.assertTrue(
-            is_hourly_settle_check(
-                dt.datetime(2026, 12, 29, 2, 5, tzinfo=dt.timezone.utc),
-                first_game,
-            )
-        )
-        self.assertFalse(
-            is_hourly_settle_check(
-                dt.datetime(2026, 12, 29, 0, 59, tzinfo=dt.timezone.utc),
-                first_game,
-            )
-        )
-        self.assertFalse(
-            is_hourly_settle_check(
-                dt.datetime(2026, 12, 29, 2, 15, tzinfo=dt.timezone.utc),
-                first_game,
-            )
-        )
+    def test_checks_yesterday_slate_after_eastern_midnight(self):
+        with patch("tracker.get_nba_games", side_effect=[[], [{}]]), patch(
+            "tracker.run_once"
+        ) as run_once:
+            run_hourly_update(Path("picks.db"), Path("dashboard.html"), "article")
+
+        self.assertEqual(run_once.call_count, 1)
 
 
 if __name__ == "__main__":

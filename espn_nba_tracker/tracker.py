@@ -434,19 +434,6 @@ def all_games_final(events: List[Dict[str, Any]]) -> bool:
     return True
 
 
-def is_pregame_window(
-    now_utc: dt.datetime,
-    first_game_utc: dt.datetime,
-    minutes_before: int = 30,
-) -> bool:
-    target_utc = first_game_utc - dt.timedelta(minutes=minutes_before)
-    return target_utc - dt.timedelta(minutes=15) <= now_utc <= target_utc + dt.timedelta(minutes=15)
-
-
-def is_hourly_settle_check(now_utc: dt.datetime, first_game_utc: dt.datetime) -> bool:
-    return first_game_utc <= now_utc and now_utc.minute <= 10
-
-
 def discover_daily_article_url(fallback_url: str = DEFAULT_ARTICLE_URL) -> str:
     """
     Use ESPN's news API to locate the latest daily fantasy basketball tips /
@@ -4114,7 +4101,6 @@ def run_once(
     ignore_window: bool = False,
     wait_until_window: bool = False,
     minutes_before: int = 30,
-    scheduled_pregame: bool = False,
 ) -> None:
     conn = init_db(db_path)
     now_eastern = dt.datetime.now(dt.timezone.utc).astimezone(NBA_TIMEZONE)
@@ -4170,11 +4156,7 @@ def run_once(
             dt.datetime.now(dt.timezone.utc).isoformat(),
             added,
             graded,
-            (
-                "Scheduled pregame fetch | "
-                if scheduled_pregame
-                else ""
-            ) + f"Author: {parsed['author']} | Parsed {len(parsed['picks'])} picks",
+            f"Author: {parsed['author']} | Parsed {len(parsed['picks'])} picks",
         ),
     )
     conn.commit()
@@ -4235,93 +4217,35 @@ def run_postgame_settle(
     return graded
 
 
-def run_scheduled_check(
+def run_hourly_update(
     db_path: Path,
     dashboard_path: Path,
     article_url: str,
-    minutes_before: int = 30,
 ) -> None:
-    """Run the pregame fetch near tipoff and settle pending picks hourly during the slate."""
-    now_utc = dt.datetime.now(dt.timezone.utc)
-    now_eastern = now_utc.astimezone(NBA_TIMEZONE)
-    game_date = now_eastern.strftime("%Y%m%d")
-    game_date_iso = f"{game_date[:4]}-{game_date[4:6]}-{game_date[6:8]}"
-    conn = init_db(db_path)
-    events = get_nba_games(game_date)
-    first_game_utc = get_first_game_time_utc(events)
-    if first_game_utc:
-        if is_pregame_window(now_utc, first_game_utc, minutes_before):
-            fetched = conn.execute(
-                "SELECT 1 FROM runs WHERE run_date = ? AND notes LIKE 'Scheduled pregame fetch%' LIMIT 1",
-                (game_date_iso,),
-            ).fetchone()
-            if not fetched:
-                run_once(
-                    db_path=db_path,
-                    dashboard_path=dashboard_path,
-                    article_url=article_url,
-                    ignore_window=True,
-                    scheduled_pregame=True,
-                )
-
-    if not events:
-        print(f"[{game_date_iso}] No NBA games scheduled today.")
-
-    if now_utc.minute <= 10:
-        candidate_dates = [
-            now_eastern.date(),
-            now_eastern.date() - dt.timedelta(days=1),
-        ]
-        for candidate_date in candidate_dates:
-            candidate_iso = candidate_date.isoformat()
-            pending = conn.execute(
-                "SELECT COUNT(*) FROM picks WHERE game_date = ? AND status = 'pending'",
-                (candidate_iso,),
-            ).fetchone()[0]
-            if not pending:
-                continue
-            candidate_yyyymmdd = candidate_date.strftime("%Y%m%d")
-            candidate_events = (
-                events
-                if candidate_yyyymmdd == game_date
-                else get_nba_games(candidate_yyyymmdd)
-            )
-            candidate_first_game = get_first_game_time_utc(candidate_events)
-            if (
-                not candidate_first_game
-                or not is_hourly_settle_check(now_utc, candidate_first_game)
-            ):
-                continue
-
-            hour_marker = now_utc.replace(minute=0, second=0, microsecond=0).isoformat()
-            settled_this_hour = conn.execute(
-                "SELECT 1 FROM runs WHERE run_date = ? AND notes = ? LIMIT 1",
-                (candidate_iso, f"Scheduled hourly settle {hour_marker}"),
-            ).fetchone()
-            if settled_this_hour:
-                continue
-
-            graded = settle_pending_picks(conn)
-            if graded:
-                dash = generate_dashboard(conn, dashboard_path)
-                conn.execute(
-                    """
-                    INSERT INTO runs (run_date, executed_at, picks_added, picks_graded, notes)
-                    VALUES (?, ?, 0, ?, ?)
-                    """,
-                    (
-                        candidate_iso,
-                        now_utc.isoformat(),
-                        graded,
-                        f"Scheduled hourly settle {hour_marker}",
-                    ),
-                )
-                conn.commit()
-                print(
-                    f"[{candidate_iso}] Hourly settle: graded {graded} picks | "
-                    f"Dashboard: {dash}"
-                )
+    """Fetch picks and settle completed games on each hourly check with an NBA slate."""
+    now_eastern = dt.datetime.now(dt.timezone.utc).astimezone(NBA_TIMEZONE)
+    today = now_eastern.date()
+    game_dates = (today, today - dt.timedelta(days=1))
+    scheduled_date = None
+    for game_date in game_dates:
+        if get_nba_games(game_date.strftime("%Y%m%d")):
+            scheduled_date = game_date
             break
+    if scheduled_date is None:
+        game_date_iso = today.isoformat()
+        print(f"[{game_date_iso}] No NBA games scheduled; skipping hourly update.")
+        return
+
+    print(
+        f"[{scheduled_date.isoformat()}] NBA slate found; "
+        "fetching picks and grading completed games."
+    )
+    run_once(
+        db_path=db_path,
+        dashboard_path=dashboard_path,
+        article_url=article_url,
+        ignore_window=True,
+    )
 
 
 def run_daily_loop(
@@ -4384,18 +4308,17 @@ def main() -> None:
     parser.add_argument("--wait", action="store_true", help="Sleep until 30 min before today's first NBA game")
     parser.add_argument("--now", action="store_true", help="Fetch immediately without checking game schedule")
     parser.add_argument("--settle-only", action="store_true", help="Only settle pending picks & rebuild dashboard")
-    parser.add_argument("--scheduled-check", action="store_true", help="Check game times and run scheduled tracker work")
+    parser.add_argument("--hourly-update", action="store_true", help="Fetch picks and settle results if an NBA slate exists today or yesterday")
     parser.add_argument("--postgame-wait", action="store_true", help="Sleep until 30 min after last game, then settle")
     parser.add_argument("--dashboard-only", action="store_true", help="Only rebuild dashboard.html from SQLite")
     parser.add_argument("--grade", nargs=2, metavar=("PICK_ID", "STATUS"), help="Manually grade a pick: win|loss|push")
     args = parser.parse_args()
 
-    if args.scheduled_check:
-        run_scheduled_check(
+    if args.hourly_update:
+        run_hourly_update(
             db_path=args.db,
             dashboard_path=args.dashboard,
             article_url=args.url,
-            minutes_before=args.minutes_before,
         )
         return
 
